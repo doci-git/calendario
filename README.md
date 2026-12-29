@@ -17,18 +17,25 @@ manutenzioni e scorte.
   `docimusa@gmail.com`; il provider Email/Password deve essere attivo e l’indirizzo
   deve essere verificato.
 - Il calendario e il riepilogo settimanale vanno da lunedì a domenica inclusi. Il costo
-  settimanale è pulizie previste × 12 €. Le pulizie previste con data precedente a
-  oggi sono considerate effettuate automaticamente; il riepilogo mensile calcola il
-  costo staff su queste pulizie passate. Non è richiesta una conferma manuale. Nella
-  vista settimanale sono mostrati solo i giorni con pulizie; si cambia settimana con
-  le frecce.
+  settimanale è pulizie previste × 12 € e la biancheria prevista è un cambio completo
+  per pulizia. Nell’area Admin puoi aggiungere una pulizia a una o più camere,
+  modificarne data, camera, note e stato o cancellarla; le modifiche vengono salvate
+  su Firestore e sono condivise in tempo reale con lo Staff. Lo Staff può leggere le
+  note e confermare una pulizia effettuata. Il riepilogo mensile paga 12 € per ogni
+  pulizia confermata; i dati storici archiviati prima di questa funzione mantengono la
+  precedente stima automatica. Le pulizie automatiche modificate o cancellate restano
+  associate alla prenotazione originale senza riscrivere il calendario iCal; le
+  modifiche alle pulizie già confermate vengono registrate nello storico Admin.
 - L’Admin archivia le pulizie per data in Firestore dopo la sincronizzazione dei
   calendari. Il riepilogo dei mesi passati usa questi dati salvati, anche quando gli
   eventi non sono più presenti nei feed iCal. Per la giornata corrente, le pulizie
   già archiviate restano nel riepilogo anche se una sincronizzazione successiva non
   restituisce più il relativo evento; le nuove pulizie rilevate vengono aggiunte.
   Le sincronizzazioni successive possono aggiungere ai giorni passati pulizie
-  rilevate dai feed, senza cancellare voci già archiviate.
+  rilevate dai feed, senza cancellare voci già archiviate. Le modifiche o
+  cancellazioni manuali salvate in `apps/pulizieAdmin/cleanings` prevalgono
+  nell’Admin per la camera interessata, senza alterare la prenotazione o l’archivio
+  originale.
   L’archivio inizia a raccogliere dati dopo la pubblicazione di questa funzione e il
   primo accesso/sincronizzazione Admin; i mesi precedenti senza dati archiviati
   mostrano ancora quanto disponibile dai feed.
@@ -112,9 +119,12 @@ definiti in `firestore.rules`.
    catalogo, report completi, rifornimenti e storico restano riservati all’Admin.
    Le foto sono salvate in una raccolta Firestore dedicata: lo Staff può
    crearle e rimuovere un allegato rimasto orfano in caso di errore, mentre solo
-   l’Admin può leggerle. Anche lo storico pulizie è leggibile e modificabile solo
-   dall’Admin. Non condividere l’app prima di aver pubblicato le regole: le vecchie
-   regole permissive potrebbero lasciare i dati accessibili.
+   l’Admin può leggerle. La raccolta `cleanings` è leggibile da Admin e Staff:
+   allo Staff è consentito soltanto confermare una pulizia esistente, mentre
+   aggiunta, modifica e cancellazione sono riservate all’Admin. Lo storico delle
+   modifiche e l’archivio dei riepiloghi restano riservati all’Admin. Non condividere
+   l’app prima di aver pubblicato le regole: le vecchie regole permissive potrebbero
+   lasciare i dati accessibili.
 4. In Firestore, verifica che esista il documento `apps/pulizie` con i link iCal.
    Se non esiste, accedi come admin, configura le camere in **Impostazioni** e salva.
 

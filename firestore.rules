@@ -155,13 +155,73 @@ service cloud.firestore {
         && request.resource.data.openedBy == request.auth.uid;
     }
 
+    function validCleaning() {
+      return request.resource.data.keys().hasAll([
+          'roomId', 'date', 'source', 'adminModified', 'deleted',
+          'notes', 'status', 'completedAt', 'completedBy',
+          'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'roomId', 'date', 'source', 'adminModified', 'deleted',
+          'notes', 'status', 'completedAt', 'completedBy',
+          'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.roomId is int
+        && request.resource.data.roomId >= 0
+        && request.resource.data.roomId < 4
+        && request.resource.data.date is string
+        && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.source in ['automatic', 'manual']
+        && request.resource.data.adminModified is bool
+        && request.resource.data.deleted is bool
+        && request.resource.data.notes is string
+        && request.resource.data.notes.size() <= 1000
+        && request.resource.data.status in ['planned', 'completed']
+        && (
+          request.resource.data.completedAt == null
+          || request.resource.data.completedAt is timestamp
+        )
+        && (
+          request.resource.data.completedBy == null
+          || request.resource.data.completedBy is string
+        )
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validStaffCleaningCompletion() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'completedAt', 'completedBy', 'updatedAt'])
+        && resource.data.source in ['automatic', 'manual']
+        && resource.data.deleted != true
+        && resource.data.status != 'completed'
+        && request.resource.data.status == 'completed'
+        && request.resource.data.completedAt == request.time
+        && request.resource.data.completedBy == request.auth.uid
+        && request.resource.data.updatedAt == request.time;
+    }
+
     match /apps/pulizie {
       allow read: if true;
       allow write: if isAdmin();
     }
 
     match /apps/pulizieAdmin/cleanings/{cleaningId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin() || isAnonymousStaff();
+      allow create: if isAdmin() && validCleaning();
+      allow update: if (isAdmin() && validCleaning())
+        || (isAnonymousStaff() && validStaffCleaningCompletion());
+      allow delete: if isAdmin()
+        && resource.data.source == 'automatic'
+        && resource.data.adminModified == false
+        && resource.data.deleted == false
+        && resource.data.status == 'planned';
+    }
+
+    match /apps/pulizieAdmin/cleaningChanges/{changeId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false;
     }
 
     match /apps/pulizieAdmin/blocked/{blockId} {

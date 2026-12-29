@@ -9,7 +9,6 @@
     document.body.classList.remove('page-locked');
     document.getElementById('accessGate').remove();
   }
-
   if (sessionStorage.getItem(SESSION_KEY) === '1') unlock();
   form.addEventListener('submit', event => {
     event.preventDefault();
@@ -70,6 +69,8 @@ const blockOverridesRef = collection(db, 'apps', 'pulizieAdmin', 'blocked');
 const maintenanceReportsRef = collection(db, 'apps', 'pulizieAdmin', 'maintenanceReports');
 const maintenancePhotosRef = collection(db, 'apps', 'pulizieAdmin', 'maintenancePhotos');
 const cleaningArchiveRef = collection(db, 'apps', 'pulizieAdmin', 'cleaningArchive');
+const cleaningsRef = collection(db, 'apps', 'pulizieAdmin', 'cleanings');
+const cleaningChangesRef = collection(db, 'apps', 'pulizieAdmin', 'cleaningChanges');
 const stockProductsRef = collection(db, 'apps', 'pulizieAdmin', 'stockProducts');
 const stockReportsRef = collection(db, 'apps', 'pulizieAdmin', 'stockReports');
 const stockStatesRef = collection(db, 'apps', 'pulizieAdmin', 'stockStates');
@@ -131,6 +132,9 @@ const state = {
   events: [],
   detectedNames: {},
   blockOverrides: {},
+  cleanings: [],
+  cleaningsError: null,
+  cleaningsActionError: null,
   adminDate: toKey(new Date()),
   adminPeriod: 'week',
   adminTab: 'calendar',
@@ -301,6 +305,23 @@ let unsubscribeDoorOpenings = null;
 let unsubscribeStockProducts = null;
 let unsubscribeStockReports = null;
 let unsubscribeStockHistory = null;
+let unsubscribeCleanings = null;
+
+function subscribeToCleanings() {
+  if (unsubscribeCleanings) unsubscribeCleanings();
+  state.cleaningsError = null;
+  unsubscribeCleanings = onSnapshot(cleaningsRef, snapshot => {
+    state.cleanings = snapshot.docs.map(item => ({
+      id: item.id,
+      ...item.data()
+    }));
+    state.cleaningsError = null;
+    render();
+  }, error => {
+    state.cleaningsError = 'Impossibile sincronizzare le pulizie: ' + error.message;
+    render();
+  });
+}
 
 function stopStockSubscriptions() {
   [unsubscribeStockProducts, unsubscribeStockReports, unsubscribeStockHistory]
@@ -1069,6 +1090,11 @@ async function refreshAll() {
 
   if (state.isAdmin) {
     try {
+      await syncAutomaticCleanings(failedTasks);
+    } catch (err) {
+      state.cleaningsError = 'Impossibile sincronizzare le pulizie su Firebase: ' + err.message;
+    }
+    try {
       await persistCleaningArchive(failedTasks);
     } catch (err) {
       state.adminArchiveError = 'Impossibile salvare lo storico delle pulizie: ' + err.message;
@@ -1083,23 +1109,153 @@ async function refreshAll() {
    LOGICA PULIZIE
 ============================================================ */
 function getCleaningsForDate(dateKey) {
-  const res = [];
-  const n = state.settings.rooms.length;
-  for (let r = 0; r < n; r++) {
-    if (state.blockOverrides[cleaningKey(r, dateKey)]) continue;
-    const evs = state.events.filter(e => e.roomId === r);
-    const outEv = getCheckoutEvent(evs, dateKey);
-    if (!outEv) continue;
-    const inEv = evs.find(e => e.start === dateKey && isReservationEvent(e));
-    res.push({
-      roomId: r,
-      hasCheckin: !!inEv,
-      guestOut: outEv.summary || '',
-      guestIn: inEv ? (inEv.summary || '') : '',
-      source: outEv.source || ''
+  const records = state.cleanings;
+  const entries = [];
+  const currentRecords = records.filter(record => {
+    if (record.date !== dateKey || record.deleted === true) return false;
+    return record.source === 'manual' ||
+      !state.blockOverrides[cleaningKey(record.roomId, dateKey)];
+  });
+  const roomsWithRecords = new Set(currentRecords.map(record => record.roomId));
+
+  for (let roomId = 0; roomId < state.settings.rooms.length; roomId++) {
+    if (state.blockOverrides[cleaningKey(roomId, dateKey)] ||
+        records.some(record => record.id === cleaningKey(roomId, dateKey))) continue;
+    const roomEvents = state.events.filter(event => event.roomId === roomId);
+    const checkout = getCheckoutEvent(roomEvents, dateKey);
+    if (!checkout || roomsWithRecords.has(roomId)) continue;
+    const checkin = roomEvents.find(event =>
+      event.start === dateKey && isReservationEvent(event)
+    );
+    entries.push({
+      id: cleaningKey(roomId, dateKey),
+      roomId,
+      date: dateKey,
+      hasCheckin: Boolean(checkin),
+      guestOut: checkout.summary || '',
+      guestIn: checkin ? (checkin.summary || '') : '',
+      source: 'automatic',
+      status: 'planned',
+      completed: false,
+      notes: '',
+      adminModified: false
     });
   }
-  return res;
+
+  currentRecords.forEach(record => {
+    if (!Number.isInteger(record.roomId) ||
+        record.roomId < 0 || record.roomId >= state.settings.rooms.length) return;
+    entries.push({
+      ...record,
+      hasCheckin: state.events.some(event =>
+        event.roomId === record.roomId && event.start === dateKey && isReservationEvent(event)
+      ),
+      completed: record.status === 'completed',
+      source: record.source === 'manual' ? 'manual' : 'automatic',
+      notes: typeof record.notes === 'string' ? record.notes : ''
+    });
+  });
+
+  return entries.sort((a, b) => a.roomId - b.roomId);
+}
+
+async function syncAutomaticCleanings(failedTasks) {
+  if (!state.isAdmin) return;
+  const failedFeeds = new Set(failedTasks.map(task => `${task.roomId}|${task.sourceTag}`));
+  const syncedRooms = new Set();
+  state.settings.rooms.forEach((room, roomId) => {
+    const tasks = buildTasksForRoom(room, roomId);
+    if (tasks.length && tasks.every(task => !failedFeeds.has(`${roomId}|${task.sourceTag}`))) {
+      syncedRooms.add(roomId);
+    }
+  });
+
+  const snapshot = await getDocs(cleaningsRef);
+  const storedById = new Map(snapshot.docs.map(item => [item.id, item.data()]));
+  const liveKeys = new Set();
+  const writes = [];
+  const dates = new Set(state.events.map(event => event.end));
+
+  dates.forEach(date => {
+    for (const roomId of syncedRooms) {
+      if (state.blockOverrides[cleaningKey(roomId, date)]) continue;
+      const checkout = getCheckoutEvent(
+        state.events.filter(event => event.roomId === roomId),
+        date
+      );
+      if (!checkout) continue;
+      const id = cleaningKey(roomId, date);
+      liveKeys.add(id);
+      const existing = storedById.get(id);
+      const reviveManualCancellation = existing &&
+        existing.source === 'manual' &&
+        existing.deleted === true &&
+        existing.status !== 'completed';
+      if (existing && !reviveManualCancellation) continue;
+      writes.push({
+        ref: doc(cleaningsRef, id),
+        reviveManualCancellation,
+        data: {
+          roomId,
+          date,
+          source: 'automatic',
+          adminModified: false,
+          deleted: false,
+          notes: '',
+          status: 'planned',
+          completedAt: null,
+          completedBy: null,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        }
+      });
+    }
+  });
+
+  const today = toKey(new Date());
+  snapshot.docs.forEach(item => {
+    const cleaning = item.data();
+    if (!syncedRooms.has(cleaning.roomId) ||
+        cleaning.date < today ||
+        cleaning.source !== 'automatic' ||
+        cleaning.adminModified === true ||
+        cleaning.deleted === true ||
+        cleaning.status === 'completed' ||
+        liveKeys.has(item.id)) return;
+    writes.push({ ref: item.ref, delete: true });
+  });
+
+  for (let offset = 0; offset < writes.length; offset += 20) {
+    await Promise.all(writes.slice(offset, offset + 20).map(write =>
+      runTransaction(db, async transaction => {
+        const current = await transaction.get(write.ref);
+        if (write.delete) {
+          if (!current.exists()) return;
+          const cleaning = current.data();
+          if (cleaning.source === 'automatic' &&
+              cleaning.adminModified !== true &&
+              cleaning.deleted !== true &&
+              cleaning.status !== 'completed' &&
+              cleaning.date >= today) transaction.delete(write.ref);
+        } else if (!current.exists() || (
+          write.reviveManualCancellation &&
+          current.data().source === 'manual' &&
+          current.data().deleted === true &&
+          current.data().status !== 'completed'
+        )) {
+          transaction.set(write.ref, write.data);
+        }
+      })
+    ));
+  }
+  if (writes.length) {
+    const updatedSnapshot = await getDocs(cleaningsRef);
+    state.cleanings = updatedSnapshot.docs.map(item => ({
+      id: item.id,
+      ...item.data()
+    }));
+  }
+  state.cleaningsError = null;
 }
 
 function getCheckoutEvent(events, dateKey) {
@@ -1120,8 +1276,7 @@ function getRoomStatus(roomId, dateKey) {
   const evs = state.events.filter(e => e.roomId === roomId);
   const reservations = evs.filter(isReservationEvent);
   const checkin  = reservations.some(e => e.start === dateKey);
-  const checkout = !state.blockOverrides[cleaningKey(roomId, dateKey)] &&
-    Boolean(getCheckoutEvent(evs, dateKey));
+  const checkout = getCleaningsForDate(dateKey).some(entry => entry.roomId === roomId);
   const occupied = evs.some(e => e.start <= dateKey && dateKey < e.end);
   if (checkout && checkin) return 'both';
   if (checkout) return 'checkout';
@@ -1280,6 +1435,9 @@ function viewHome() {
       <br><br><em>Se vedi "CORS bloccato" o "Errore di rete", prova a impostare un proxy diverso in Impostazioni o configura un Cloudflare Worker personale.</em>
     </div>`;
   }
+  if (state.cleaningsActionError) {
+    html += `<div class="error-box">${escapeHtml(state.cleaningsActionError)}</div>`;
+  }
 
   const noUrls = state.settings.rooms.every(r => {
     return !r.airbnb && !r.booking;
@@ -1330,22 +1488,23 @@ function renderCleaningCard(dk, c) {
   if (both) cls += ' both';
 
   const guest = state.settings.showGuestName ? cleanGuestName(c.guestOut) : null;
-  const srcBadge = c.source
-    ? `<span class="src-badge direct">${escapeHtml(c.source)}</span>`
-    : '';
-
+  const completed = c.completed;
   return `
   <div class="${cls} staff-cleaning-row">
     <div class="staff-cleaning-content">
       <div class="cc-top">
-        <div class="cc-room">🧹 ${escapeHtml(room.name.toUpperCase())}${srcBadge}</div>
+        <div class="cc-room">🧹 ${escapeHtml(room.name.toUpperCase())}</div>
+        <div class="staff-cleaning-actions">
+          ${completed ? '<span class="staff-cleaning-complete">✓ Effettuata</span>' : ''}
+          <button class="report-issue-btn" data-action="newMaintenanceReport"
+            data-room="${c.roomId}">🔧 Segnala problema</button>
+        </div>
       </div>
       <div class="cc-info">Check-out: ${escapeHtml(state.settings.checkoutTime)}</div>
       ${both ? `<div class="cc-both">⚠️ CHECK-OUT + NUOVO CHECK-IN (${escapeHtml(state.settings.checkinTime)})</div>` : ''}
       ${guest ? `<div class="cc-guest">👤 ${escapeHtml(guest)}</div>` : ''}
+      ${c.notes ? `<div class="cc-notes">📝 ${escapeHtml(c.notes)}</div>` : ''}
     </div>
-    <button class="report-issue-btn" data-action="newMaintenanceReport"
-      data-room="${c.roomId}">🔧 Segnala problema</button>
   </div>`;
 }
 
@@ -1358,6 +1517,12 @@ function viewCalendar() {
   for (let i = 0; i < 15; i++) days.push(addDays(today, i));
 
   let html = `<div class="view-title">📅 Prossimi 15 giorni</div>`;
+  if (state.cleaningsError) {
+    html += `<div class="error-box">${escapeHtml(state.cleaningsError)}</div>`;
+  }
+  if (state.cleaningsActionError) {
+    html += `<div class="error-box">${escapeHtml(state.cleaningsActionError)}</div>`;
+  }
   html += `<div class="cal-wrap"><div class="cal-grid">`;
 
   html += `<div class="cal-cell cal-head">Data</div>`;
@@ -1447,12 +1612,11 @@ function viewStaffStock() {
    AREA ADMIN
 ============================================================ */
 function getAdminEntriesForDate(dateKey) {
-  const completed = dateKey < toKey(new Date());
   const entries = getCleaningsForDate(dateKey).map(cleaning => ({
-      ...cleaning,
-      completed,
-      blocked: false
-    }));
+    ...cleaning,
+    completed: cleaning.completed === true,
+    blocked: false
+  }));
 
   Object.values(state.blockOverrides).forEach(override => {
     if (override.date !== dateKey || entries.some(entry => entry.roomId === override.roomId)) return;
@@ -1480,6 +1644,46 @@ function getAdminSummary(start, end) {
     });
   }
   return summary;
+}
+
+function getAdminSummaryForArchivedDay(dateKey, archivedDay) {
+  const summaryEntries = new Map();
+  const storedById = new Map(state.cleanings.map(cleaning => [cleaning.id, cleaning]));
+  const currentEntries = getAdminEntriesForDate(dateKey)
+    .filter(entry => !entry.blocked);
+  const archivedRooms = new Set();
+
+  (Array.isArray(archivedDay.entries) ? archivedDay.entries : []).forEach(entry => {
+    if (!Number.isInteger(entry.roomId)) return;
+    archivedRooms.add(entry.roomId);
+    const id = cleaningKey(entry.roomId, dateKey);
+    const override = storedById.get(id);
+    if (state.blockOverrides[id]) return;
+    if (!override) {
+      summaryEntries.set(entry.roomId, { completed: archivedDay.completed === true });
+      return;
+    }
+    if (override.deleted === true || override.date !== dateKey ||
+        override.roomId !== entry.roomId) return;
+    const active = currentEntries.find(item =>
+      item.roomId === entry.roomId && item.id === override.id
+    );
+    if (active) summaryEntries.set(entry.roomId, active);
+  });
+
+  currentEntries.forEach(entry => {
+    if (!archivedRooms.has(entry.roomId) ||
+        storedById.has(cleaningKey(entry.roomId, dateKey)) ||
+        storedById.has(entry.id)) {
+      summaryEntries.set(entry.roomId, entry);
+    }
+  });
+
+  const entries = Array.from(summaryEntries.values());
+  return {
+    planned: entries.length,
+    completed: entries.filter(entry => entry.completed === true).length
+  };
 }
 
 async function commitCleaningArchive(writes) {
@@ -1537,7 +1741,10 @@ async function persistCleaningArchive(failedTasks) {
   });
 
   const liveEntriesByDate = new Map();
-  const eventDates = new Set(state.events.map(event => event.end));
+  const eventDates = new Set([
+    ...state.events.map(event => event.end),
+    ...state.cleanings.map(cleaning => cleaning.date)
+  ]);
   for (const date of eventDates) {
     const entries = getCleaningsForDate(date)
       .map(entry => ({ roomId: entry.roomId }))
@@ -1731,25 +1938,36 @@ function renderAdminCleaning(dateKey, entry) {
     actionButtons += `<button class="btn btn-block" data-action="toggleBlock"
       data-room="${entry.roomId}" data-date="${dateKey}">Ripristina pulizia</button>`;
   } else {
-    actionButtons += `<button class="btn btn-block" data-action="toggleBlock"
+    actionButtons += `<button class="btn btn-outline" data-action="editCleaning"
+      data-cleaning-id="${escapeAttr(entry.id)}" data-date="${dateKey}">Modifica</button>
+      <button class="btn btn-danger" data-action="deleteCleaning"
+        data-cleaning-id="${escapeAttr(entry.id)}" data-date="${dateKey}">Cancella</button>`;
+    if (entry.source === 'automatic') {
+      actionButtons += `<button class="btn btn-block" data-action="toggleBlock"
         data-room="${entry.roomId}" data-date="${dateKey}">Segna blocco</button>`;
+    }
   }
 
   const status = entry.completed ? '✅ Effettuata' :
     entry.blocked ? '⛔ Blocco escluso' : 'Da effettuare';
+  const origin = entry.source === 'manual' ? 'Manuale' : 'Automatica';
   return `<div class="${classes.join(' ')}">
     <div class="admin-cleaning-top">
-      <span>🧹 ${escapeHtml(room.name)} ${renderMaintenanceIndicator(entry.roomId)}</span>
+      <span>🧹 ${escapeHtml(room.name)} ${renderMaintenanceIndicator(entry.roomId)}
+        ${entry.blocked ? '' : `<span class="cleaning-origin ${entry.source === 'manual' ? 'manual' : 'automatic'}">${origin}</span>`}</span>
       <span class="admin-cleaning-state">${status}</span>
     </div>
+    ${entry.notes ? `<div class="admin-cleaning-notes">📝 ${escapeHtml(entry.notes)}</div>` : ''}
     <div class="admin-cleaning-actions">${actionButtons}</div>
   </div>`;
 }
 
 function renderAdminDay(dateKey) {
   const entries = getAdminEntriesForDate(dateKey);
-  if (!entries.length) return '<div class="no-clean">Nessuna pulizia prevista</div>';
-  return entries.map(entry => renderAdminCleaning(dateKey, entry)).join('');
+  return `${entries.length
+    ? entries.map(entry => renderAdminCleaning(dateKey, entry)).join('')
+    : '<div class="no-clean">Nessuna pulizia prevista</div>'}
+    <button class="btn btn-primary" data-action="addCleaning" data-date="${dateKey}">+ Aggiungi pulizia</button>`;
 }
 
 function renderAdminWeekDay(dateKey, entries) {
@@ -1760,20 +1978,33 @@ function renderAdminWeekDay(dateKey, entries) {
     if (!room) return '';
     const status = entry.blocked ? 'Blocco escluso' :
       entry.completed ? 'Effettuata' : 'Da effettuare';
-    const action = entry.blocked ? 'Ripristina pulizia' : 'Segna blocco';
     const rowClass = entry.blocked ? 'blocked' : entry.completed ? 'done' : '';
     return `<div class="admin-week-room ${rowClass}">
-      <span class="admin-week-room-name">🧹 ${escapeHtml(room.name)} ${renderMaintenanceIndicator(entry.roomId)}</span>
+      <span class="admin-week-room-name">🧹 ${escapeHtml(room.name)} ${renderMaintenanceIndicator(entry.roomId)}
+        ${entry.blocked ? '' : `<span class="cleaning-origin ${entry.source === 'manual' ? 'manual' : 'automatic'}">${entry.source === 'manual' ? 'Manuale' : 'Automatica'}</span>`}</span>
       <span class="admin-week-room-state">${status}</span>
-      <button class="btn btn-block" data-action="toggleBlock"
-        data-room="${entry.roomId}" data-date="${dateKey}">${action}</button>
+      ${entry.blocked
+        ? `<button class="btn btn-block" data-action="toggleBlock"
+            data-room="${entry.roomId}" data-date="${dateKey}">Ripristina pulizia</button>`
+        : `<div class="admin-cleaning-actions">
+            <button class="btn btn-outline" data-action="editCleaning"
+              data-cleaning-id="${escapeAttr(entry.id)}" data-date="${dateKey}">Modifica</button>
+            <button class="btn btn-danger" data-action="deleteCleaning"
+              data-cleaning-id="${escapeAttr(entry.id)}" data-date="${dateKey}">Cancella</button>
+            ${entry.source === 'automatic'
+              ? `<button class="btn btn-block" data-action="toggleBlock"
+                  data-room="${entry.roomId}" data-date="${dateKey}">Segna blocco</button>`
+              : ''}
+          </div>`}
     </div>`;
-  }).join('');
+  }).join('') || '<div class="no-clean">Nessuna pulizia prevista</div>';
 
   return `<div class="admin-week-day">
     <div class="admin-week-heading">
       <span>${GIORNI[date.getDay()].toUpperCase()} — ${formatCalendarDay(dateKey)}</span>
-      <span class="admin-week-count">${roomLabel}</span>
+      <span class="admin-week-count">${roomLabel}
+        <button class="btn btn-primary admin-add-day" data-action="addCleaning" data-date="${dateKey}">+ Aggiungi</button>
+      </span>
     </div>
     ${rooms}
   </div>`;
@@ -1803,6 +2034,12 @@ function viewAdmin() {
     </div>
     ${state.adminActionError
       ? `<div class="error-box">${escapeHtml(state.adminActionError)}</div>`
+      : ''}
+    ${state.cleaningsError
+      ? `<div class="error-box">${escapeHtml(state.cleaningsError)}</div>`
+      : ''}
+    ${state.cleaningsActionError
+      ? `<div class="error-box">${escapeHtml(state.cleaningsActionError)}</div>`
       : ''}`;
 
   if (state.adminTab === 'maintenance') return html + renderAdminMaintenance();
@@ -1821,6 +2058,8 @@ function renderAdminCalendar() {
     <button class="btn ${monthly ? 'btn-primary' : 'btn-outline'}"
       data-action="adminPeriod" data-target="calendar" data-period="month">Mese</button>
   </div>`;
+  html += `<button class="btn btn-primary admin-add-cleaning" data-action="addCleaning"
+    data-date="${escapeAttr(state.adminDate)}">+ Aggiungi pulizia</button>`;
 
   if (monthly) {
     html += adminControls(date, true, 'calendar');
@@ -1831,19 +2070,15 @@ function renderAdminCalendar() {
     const start = mondayOfWeek(date);
     html += adminControls(date, false, 'calendar');
     html += '<div class="admin-day-list">';
-    let daysWithCleanings = 0;
     for (let offset = 0; offset < 7; offset++) {
       const day = addDays(start, offset);
       const key = toKey(day);
       const entries = getAdminEntriesForDate(key);
-      if (!entries.length) continue;
       html += renderAdminWeekDay(key, entries);
-      daysWithCleanings++;
     }
-    if (!daysWithCleanings) html += '<div class="empty">Nessuna pulizia prevista questa settimana.</div>';
     html += '</div>';
   }
-  html += `<div class="admin-note">Le pulizie previste derivano dai check-out iCal. Le camere con 🔧 hanno manutenzioni aperte. Puoi escludere un blocco calendario.</div>`;
+  html += `<div class="admin-note">Le pulizie automatiche derivano dai check-out iCal; quelle manuali restano salvate su Firebase. Le camere con 🔧 hanno manutenzioni aperte. Usa “Segna blocco” per escludere un evento ambiguo.</div>`;
   return html;
 }
 
@@ -1873,9 +2108,9 @@ function renderAdminSummary() {
     const dayKey = toKey(day);
     const archivedDay = dayKey <= today ? archivedByDate.get(dayKey) : null;
     if (archivedDay) {
-      const count = Array.isArray(archivedDay.entries) ? archivedDay.entries.length : 0;
-      summary.planned += count;
-      if (archivedDay.completed) summary.completed += count;
+      const daySummary = getAdminSummaryForArchivedDay(dayKey, archivedDay);
+      summary.planned += daySummary.planned;
+      summary.completed += daySummary.completed;
     } else {
       const liveSummary = getAdminSummary(day, addDays(day, 1));
       summary.planned += liveSummary.planned;
@@ -2135,6 +2370,293 @@ function renderAdminMonth(date) {
     </button>`;
   }
   return `${html}</div></div>`;
+}
+
+function showCleaningForm(dateKey, cleaning) {
+  if (!state.isAdmin) return;
+  const editing = Boolean(cleaning);
+  const roomOptions = state.settings.rooms.map((room, roomId) => {
+    const selected = editing && cleaning.roomId === roomId ? 'selected' : '';
+    return `<option value="${roomId}" ${selected}>${escapeHtml(room.name)}</option>`;
+  }).join('');
+  const roomChoices = state.settings.rooms.map((room, roomId) => `
+    <label class="cleaning-room-choice">
+      <input type="checkbox" name="roomIds" value="${roomId}">
+      <span>${escapeHtml(room.name)}</span>
+    </label>`).join('');
+  document.getElementById('modal').innerHTML = `<div class="modal-bg" data-modal-bg>
+    <form class="modal cleaning-form" data-cleaning-form
+      data-cleaning-id="${editing ? escapeAttr(cleaning.id) : ''}"
+      data-original-date="${escapeAttr(dateKey)}">
+      <div class="modal-title">${editing ? 'Modifica pulizia' : '+ Aggiungi pulizia'}</div>
+      <label class="lbl" for="cleaningDate">Data</label>
+      <input class="inp" id="cleaningDate" name="date" type="date"
+        value="${escapeAttr(dateKey)}" required>
+      ${editing
+        ? `<label class="lbl" for="cleaningRoom">Camera</label>
+          <select class="inp" id="cleaningRoom" name="roomId" required>${roomOptions}</select>
+          <label class="lbl" for="cleaningStatus">Stato</label>
+          <select class="inp" id="cleaningStatus" name="status" required>
+            <option value="planned" ${cleaning.completed ? '' : 'selected'}>Da effettuare</option>
+            <option value="completed" ${cleaning.completed ? 'selected' : ''}>Effettuata</option>
+          </select>`
+        : `<span class="lbl">Camere</span>
+          <div class="cleaning-room-list">${roomChoices}</div>`}
+      <label class="lbl" for="cleaningNotes">Note per lo staff (facoltative)</label>
+      <textarea class="inp cleaning-notes-input" id="cleaningNotes" name="notes"
+        maxlength="1000" placeholder="Indicazioni per lo staff">${escapeHtml(cleaning ? cleaning.notes : '')}</textarea>
+      <div class="error-box" data-cleaning-feedback hidden></div>
+      <button class="btn btn-primary" type="submit">Salva</button>
+      <button class="btn btn-close" type="button" data-action="closeModal">Annulla</button>
+    </form>
+  </div>`;
+}
+
+function cleaningAuditData(cleaning) {
+  return {
+    roomId: cleaning.roomId,
+    date: cleaning.date,
+    source: cleaning.source,
+    notes: cleaning.notes || '',
+    status: cleaning.status || 'planned',
+    deleted: cleaning.deleted === true,
+    completedAt: cleaning.completedAt || null,
+    completedBy: cleaning.completedBy || null
+  };
+}
+
+async function saveCleaningFromForm(form) {
+  if (!state.isAdmin || !auth.currentUser ||
+      auth.currentUser.email !== ADMIN_EMAIL || !auth.currentUser.emailVerified) {
+    throw new Error('Solo l’amministratore può modificare le pulizie.');
+  }
+  const date = form.elements.date.value;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || toKey(fromKey(date)) !== date) {
+    throw new Error('Seleziona una data valida.');
+  }
+  const notes = form.elements.notes.value.trim();
+  const editingId = form.dataset.cleaningId;
+  const selectedRoomIds = editingId
+    ? [Number(form.elements.roomId.value)]
+    : Array.from(form.querySelectorAll('[name="roomIds"]:checked'), input => Number(input.value));
+  if (!selectedRoomIds.length) throw new Error('Seleziona almeno una camera.');
+  if (selectedRoomIds.some(roomId =>
+    !Number.isInteger(roomId) || roomId < 0 || roomId >= state.settings.rooms.length
+  )) throw new Error('La camera selezionata non è valida.');
+  if (new Set(selectedRoomIds).size !== selectedRoomIds.length) {
+    throw new Error('La stessa camera è stata selezionata più di una volta.');
+  }
+
+  const status = editingId ? form.elements.status.value : 'planned';
+  if (!['planned', 'completed'].includes(status)) {
+    throw new Error('Seleziona uno stato valido.');
+  }
+  const entries = editingId
+    ? [getCleaningsForDate(form.dataset.originalDate).find(entry => entry.id === editingId)]
+    : selectedRoomIds.map(roomId => ({ roomId, date, source: 'manual', status: 'planned' }));
+  if (entries.some(entry => !entry)) {
+    throw new Error('La pulizia non è più disponibile. Aggiorna il calendario e riprova.');
+  }
+  const editEntry = editingId ? entries[0] : null;
+  const roomId = selectedRoomIds[0];
+  const source = editEntry ? editEntry.source : 'manual';
+  const next = {
+    roomId,
+    date,
+    source,
+    notes,
+    status,
+    adminModified: true,
+    deleted: false
+  };
+  if (editEntry) {
+    const unchanged = editEntry.roomId === next.roomId && editEntry.date === next.date &&
+      (editEntry.notes || '') === next.notes && editEntry.completed === (status === 'completed');
+    if (unchanged) {
+      closeModal();
+      toast('Nessuna modifica da salvare');
+      return;
+    }
+    if (editEntry.completed && !window.confirm(
+      'Questa pulizia risulta già effettuata. Confermi la correzione? La modifica verrà registrata nello storico.'
+    )) {
+      form.querySelector('[type="submit"]').disabled = false;
+      delete form.dataset.submitting;
+      return;
+    }
+    const collision = getCleaningsForDate(date).find(entry =>
+      entry.roomId === roomId && entry.id !== editEntry.id
+    );
+    if (collision) throw new Error('Esiste già una pulizia per questa camera e data.');
+    const cleaningRef = doc(cleaningsRef, editingId);
+    const targetRef = doc(cleaningsRef, cleaningKey(roomId, date));
+    const auditRef = doc(cleaningChangesRef);
+    const before = cleaningAuditData(editEntry);
+    const after = { ...next, id: targetRef.id };
+    await runTransaction(db, async transaction => {
+      const sourceSnapshot = await transaction.get(cleaningRef);
+      if (sourceSnapshot.exists()) {
+        const latest = sourceSnapshot.data();
+        if (latest.deleted === true || latest.roomId !== editEntry.roomId ||
+            latest.date !== editEntry.date ||
+            (latest.status === 'completed') !== editEntry.completed ||
+            (latest.notes || '') !== (editEntry.notes || '')) {
+          throw new Error('La pulizia è cambiata su un altro dispositivo. Aggiorna il calendario e riprova.');
+        }
+      }
+      let targetSnapshot = sourceSnapshot;
+      let archiveSnapshot = null;
+      if (targetRef.id !== cleaningRef.id) {
+        targetSnapshot = await transaction.get(targetRef);
+        if (targetSnapshot.exists() && targetSnapshot.data().deleted !== true) {
+          throw new Error('Esiste già una pulizia per questa camera e data.');
+        }
+        archiveSnapshot = await transaction.get(doc(cleaningArchiveRef, date));
+        const archivedRoomExists = archiveSnapshot.exists() &&
+          Array.isArray(archiveSnapshot.data().entries) &&
+          archiveSnapshot.data().entries.some(entry => entry.roomId === roomId);
+        if (archivedRoomExists && !targetSnapshot.exists()) {
+          throw new Error('Questa camera ha già una pulizia nello storico della data selezionata.');
+        }
+      }
+      const existing = sourceSnapshot.exists() ? sourceSnapshot.data() : {};
+      const nextCleaning = {
+        ...existing,
+        ...next,
+        createdAt: targetSnapshot.exists() && targetSnapshot.data().createdAt
+          ? targetSnapshot.data().createdAt
+          : existing.createdAt || serverTimestamp(),
+        completedAt: status === 'completed'
+          ? existing.completedAt || serverTimestamp()
+          : null,
+        completedBy: status === 'completed'
+          ? existing.completedBy || auth.currentUser.uid
+          : null,
+        updatedAt: serverTimestamp()
+      };
+      if (targetRef.id === cleaningRef.id) {
+        transaction.set(cleaningRef, nextCleaning);
+      } else {
+        transaction.set(cleaningRef, {
+          ...existing,
+          ...next,
+          deleted: true,
+          createdAt: existing.createdAt || serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+        transaction.set(targetRef, nextCleaning);
+      }
+      transaction.set(auditRef, {
+        cleaningId: editingId,
+        action: 'modified',
+        before,
+        after,
+        changedBy: auth.currentUser.uid,
+        changedAt: serverTimestamp()
+      });
+    });
+  } else {
+    const refs = selectedRoomIds.map(roomId =>
+      doc(cleaningsRef, cleaningKey(roomId, date))
+    );
+    const collisions = selectedRoomIds.filter(roomId =>
+      getCleaningsForDate(date).some(entry => entry.roomId === roomId)
+    );
+    if (collisions.length) {
+      throw new Error(`Esiste già una pulizia per: ${collisions
+        .map(id => state.settings.rooms[id].name).join(', ')}.`);
+    }
+    await runTransaction(db, async transaction => {
+      const snapshots = await Promise.all(refs.map(ref => transaction.get(ref)));
+      const archiveSnapshot = await transaction.get(doc(cleaningArchiveRef, date));
+      if (snapshots.some(snapshot => snapshot.exists() &&
+          snapshot.data().deleted !== true)) {
+        throw new Error('Una o più camere hanno già una pulizia in questa data.');
+      }
+      const archivedRoomIds = new Set(archiveSnapshot.exists() &&
+        Array.isArray(archiveSnapshot.data().entries)
+        ? archiveSnapshot.data().entries.map(entry => entry.roomId)
+        : []);
+      if (selectedRoomIds.some((id, index) =>
+        archivedRoomIds.has(id) && !snapshots[index].exists()
+      )) {
+        throw new Error('Una o più camere hanno già una pulizia nello storico della data selezionata.');
+      }
+      refs.forEach((ref, index) => {
+        transaction.set(ref, {
+          roomId: selectedRoomIds[index],
+          date,
+          source: 'manual',
+          adminModified: true,
+          deleted: false,
+          notes,
+          status: 'planned',
+          completedAt: null,
+          completedBy: null,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      });
+    });
+  }
+  state.cleaningsActionError = null;
+  closeModal();
+  render();
+  toast(editingId ? 'Pulizia aggiornata' : 'Pulizia aggiunta');
+}
+
+async function deleteCleaning(cleaning) {
+  if (!state.isAdmin || !auth.currentUser ||
+      auth.currentUser.email !== ADMIN_EMAIL || !auth.currentUser.emailVerified) {
+    throw new Error('Solo l’amministratore può cancellare le pulizie.');
+  }
+  const message = cleaning.completed
+    ? 'Questa pulizia risulta già effettuata. Confermi la cancellazione? La pulizia resterà nello storico delle modifiche.'
+    : 'Vuoi cancellare questa pulizia programmata? La prenotazione originale non verrà modificata.';
+  if (!window.confirm(message)) return;
+
+  const cleaningRef = doc(cleaningsRef, cleaning.id);
+  const auditRef = doc(cleaningChangesRef);
+  const before = cleaningAuditData(cleaning);
+  const after = { ...before, deleted: true };
+  await runTransaction(db, async transaction => {
+    const snapshot = await transaction.get(cleaningRef);
+    if (snapshot.exists()) {
+      const latest = snapshot.data();
+      if (latest.deleted === true || latest.roomId !== cleaning.roomId ||
+          latest.date !== cleaning.date ||
+          (latest.status === 'completed') !== cleaning.completed ||
+          (latest.notes || '') !== (cleaning.notes || '')) {
+        throw new Error('La pulizia è cambiata su un altro dispositivo. Aggiorna il calendario e riprova.');
+      }
+    }
+    const existing = snapshot.exists() ? snapshot.data() : {};
+    transaction.set(cleaningRef, {
+      ...existing,
+      roomId: cleaning.roomId,
+      date: cleaning.date,
+      source: cleaning.source,
+      notes: cleaning.notes || '',
+      status: cleaning.completed ? 'completed' : 'planned',
+      adminModified: true,
+      deleted: true,
+      createdAt: existing.createdAt || serverTimestamp(),
+      completedAt: cleaning.completed ? existing.completedAt || serverTimestamp() : null,
+      completedBy: cleaning.completed ? existing.completedBy || null : null,
+      updatedAt: serverTimestamp()
+    });
+    transaction.set(auditRef, {
+      cleaningId: cleaning.id,
+      action: 'deleted',
+      before,
+      after,
+      changedBy: auth.currentUser.uid,
+      changedAt: serverTimestamp()
+    });
+  });
+  state.cleaningsActionError = null;
+  render();
+  toast('Pulizia cancellata');
 }
 
 /* ============================================================
@@ -2436,6 +2958,57 @@ document.getElementById('main').addEventListener('click', async e => {
   if (action === 'detail') {
     showDetail(+btn.dataset.room, btn.dataset.date);
   }
+  else if (action === 'addCleaning') {
+    showCleaningForm(btn.dataset.date, null);
+  }
+  else if (action === 'editCleaning') {
+    const cleaning = getCleaningsForDate(btn.dataset.date)
+      .find(entry => entry.id === btn.dataset.cleaningId);
+    if (cleaning) showCleaningForm(btn.dataset.date, cleaning);
+  }
+  else if (action === 'deleteCleaning') {
+    const cleaning = getCleaningsForDate(btn.dataset.date)
+      .find(entry => entry.id === btn.dataset.cleaningId);
+    if (!cleaning) return;
+    try {
+      await deleteCleaning(cleaning);
+    } catch (err) {
+      state.cleaningsActionError = 'Impossibile cancellare la pulizia: ' + err.message;
+      render();
+    }
+  }
+  else if (action === 'completeCleaning') {
+    if (!auth.currentUser || (!auth.currentUser.isAnonymous &&
+        !(state.isAdmin && auth.currentUser.email === ADMIN_EMAIL &&
+          auth.currentUser.emailVerified))) {
+      state.cleaningsActionError = 'Accesso non disponibile per confermare la pulizia.';
+      render();
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const cleaning = state.cleanings.find(item => item.id === btn.dataset.cleaningId);
+      if (!cleaning || cleaning.deleted === true) {
+        throw new Error('La pulizia non è più disponibile. Aggiorna il calendario.');
+      }
+      if (cleaning.status === 'completed') {
+        toast('Pulizia già confermata');
+        render();
+        return;
+      }
+      await updateDoc(doc(cleaningsRef, cleaning.id), {
+        status: 'completed',
+        completedAt: serverTimestamp(),
+        completedBy: auth.currentUser.uid,
+        updatedAt: serverTimestamp()
+      });
+      state.cleaningsActionError = null;
+      toast('Pulizia segnata come effettuata');
+    } catch (err) {
+      state.cleaningsActionError = 'Impossibile confermare la pulizia: ' + err.message;
+      render();
+    }
+  }
   else if (action === 'openDoor') {
     showDoorConfirmation();
   }
@@ -2684,6 +3257,25 @@ document.getElementById('modal').addEventListener('click', async e => {
 });
 
 document.getElementById('modal').addEventListener('submit', async e => {
+  const cleaningForm = e.target.closest('[data-cleaning-form]');
+  if (cleaningForm) {
+    e.preventDefault();
+    if (cleaningForm.dataset.submitting === '1') return;
+    cleaningForm.dataset.submitting = '1';
+    const submit = cleaningForm.querySelector('[type="submit"]');
+    const feedback = cleaningForm.querySelector('[data-cleaning-feedback]');
+    submit.disabled = true;
+    feedback.hidden = true;
+    try {
+      await saveCleaningFromForm(cleaningForm);
+    } catch (err) {
+      feedback.hidden = false;
+      feedback.textContent = err.message || 'Errore imprevisto durante il salvataggio.';
+      submit.disabled = false;
+      delete cleaningForm.dataset.submitting;
+    }
+    return;
+  }
   const reportForm = e.target.closest('[data-maintenance-form]');
   if (reportForm) {
     e.preventDefault();
@@ -2778,6 +3370,7 @@ onAuthStateChanged(auth, async user => {
   if (state.isAdmin) {
     if (!wasAdmin && (state.view === 'home' || state.view === 'stock')) state.view = 'admin';
     if (!wasAdmin) {
+      subscribeToCleanings();
       subscribeToMaintenanceReports();
       subscribeToDoorOpenings();
       subscribeToAdminStock();
@@ -2793,6 +3386,13 @@ onAuthStateChanged(auth, async user => {
     }
   } else {
     state.adminActionError = null;
+    if (wasAdmin && unsubscribeCleanings) {
+      unsubscribeCleanings();
+      unsubscribeCleanings = null;
+      state.cleanings = [];
+      state.cleaningsError = null;
+      state.cleaningsActionError = null;
+    }
     if (wasAdmin) stopStockSubscriptions();
     if (unsubscribeMaintenanceReports) {
       unsubscribeMaintenanceReports();
@@ -2818,6 +3418,7 @@ onAuthStateChanged(auth, async user => {
       }
     } else if (user.isAnonymous) {
       state.staffAuthError = null;
+      if (!unsubscribeCleanings) subscribeToCleanings();
       if (!unsubscribeStockProducts) subscribeToStaffStockProducts();
     }
   }
